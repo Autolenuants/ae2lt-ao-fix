@@ -1,18 +1,20 @@
-name: Build Mod
+name: Build and Publish Mod
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,27 +23,89 @@ jobs:
         uses: actions/setup-java@v4
         with:
           java-version: '21'
-          distribution: 'temurin'
+          distribution: temurin
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Verify tagged version matches project metadata
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          declared_version="$(sed -nE 's/^mod_version[[:space:]]*=[[:space:]]*(.*)[[:space:]]*$/\1/p' gradle.properties | tr -d '\r[:space:]')"
+          metadata_version="$(sed -nE 's/^version="([^"]+)".*/\1/p' src/main/resources/META-INF/neoforge.mods.toml | head -n 1)"
+          if [[ "$tag_version" != "$declared_version" || "$tag_version" != "$metadata_version" ]]; then
+            echo "::error::Tag v$tag_version, gradle.properties $declared_version, mods.toml $metadata_version must match"
+            exit 1
+          fi
 
       - name: Build with Gradle
-        run: ./gradlew build --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew clean build --no-daemon
 
-      - name: Upload Mod Jar
+      - name: Verify distributable JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar="build/libs/ae2lt-ao-fix-$(sed -nE 's/^mod_version=(.*)$/\1/p' gradle.properties | tr -d '\r[:space:]').jar"
+          test -s "$jar" || { echo "::error::Missing expected JAR $jar"; exit 1; }
+          echo "Verified: $jar"
+
+      - name: Upload build artifact
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         uses: actions/upload-artifact@v4
         with:
           name: ae2lt-ao-fix-jar
-          path: build/libs/*.jar
+          path: build/libs/ae2lt-ao-fix-*.jar
           if-no-files-found: error
+          retention-days: 7
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/libs/*.jar
+          files: build/libs/ae2lt-ao-fix-*.jar
+          fail_on_unmatched_files: true
           generate_release_notes: true
+
+      - name: Check publishing configuration
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          CURSEFORGE_PROJECT_ID: ${{ vars.CURSEFORGE_PROJECT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in MODRINTH_TOKEN CURSEFORGE_TOKEN MODRINTH_PROJECT_ID CURSEFORGE_PROJECT_ID; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Missing repository secret or variable: $key"
+              exit 1
+            fi
+          done
+
+      - name: Publish to Modrinth and CurseForge
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: Kira-NT/mc-publish@v3.3
+        with:
+          modrinth-id: ${{ vars.MODRINTH_PROJECT_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: build/libs/ae2lt-ao-fix-*.jar
+          name: AE2LT AO Fix ${{ github.ref_name }} (NeoForge 1.21.1)
+          version: ${{ github.ref_name }}
+          version-type: release
+          game-versions: '1.21.1'
+          game-version-filter: none
+          loaders: neoforge
+          environment: client
+          java: '21'
+          changelog: |
+            See the GitHub release notes:
+            https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+          fail-mode: fail
